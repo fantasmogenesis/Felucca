@@ -315,8 +315,14 @@ static void fm1_main(void)
             usb.ota_req = 0;
             panic_req = (1u << NTRK) - 1u;               /* every track (bit per track) */
             scr_wake_now();                             /* (its progress on the screen) */
+#if FELUCCA_FG
+            fgx_box.pause_req = 1;                      /* silent and the sequencer stopped: the USB gets the CPU */
+#endif
             if (flash_ok)
                 ota_session();                          /* returns only if nothing was committed */
+#if FELUCCA_FG
+            fgx_box.pause_req = 0;
+#endif
             lcd_fill(0, 0, 240, 240, T_BG);
             ui.force = 1;
         }
