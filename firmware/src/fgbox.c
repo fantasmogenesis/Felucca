@@ -30,15 +30,16 @@ uint32_t fg_now(void) { return fm1_ticks(); }
  * half it renders and tells fg_box how long ago each arrived (fg_box_clock locks the sequencer to them) */
 #define FGX_RT 32u
 static uint32_t fgx_rt_t[FGX_RT];
-static uint8_t fgx_rt_b[FGX_RT];
+static uint8_t fgx_rt_b[FGX_RT], fgx_rt_s[FGX_RT];   /* el byte y de dónde llegó (1 USB, 2 TRS) */
 static volatile uint32_t fgx_rt_w, fgx_rt_r;
-static void fgx_rt_push(uint32_t st)
+static void fgx_rt_push(uint32_t st, uint32_t source)
 {
     uint32_t w = fgx_rt_w;
     if (w - fgx_rt_r >= FGX_RT)
         return;
     fgx_rt_t[w % FGX_RT] = fm1_ticks();
     fgx_rt_b[w % FGX_RT] = (uint8_t)st;
+    fgx_rt_s[w % FGX_RT] = (uint8_t)source;
     RING_PUBLISH();
     fgx_rt_w = w + 1u;
 }
@@ -59,7 +60,7 @@ static void fgx_chunk(int32_t *out, uint32_t n)        /* audio ISR, via audio_b
             uint32_t now = fm1_ticks();
             while (fgx_rt_r != fgx_rt_w) {             /* 24 MHz ticks -> samples: x 44100 / 24e6 = x 147 / 80000 */
                 uint32_t r = fgx_rt_r % FGX_RT, d = now - fgx_rt_t[r];
-                fg_box_clock(&fgx_box, fgx_rt_b[r], d > 24000000u ? 44100u : d * 147u / 80000u);
+                fg_box_clock(&fgx_box, fgx_rt_b[r], d > 24000000u ? 44100u : d * 147u / 80000u, fgx_rt_s[r]);
                 RING_PUBLISH();
                 fgx_rt_r++;
             }
@@ -400,7 +401,7 @@ static void fgx_loop(void)
             fgx_mirror_ms = fm1_ms;
             fgx_mirror_on = ((pkt >> 24) & 0x7Fu) != 0u;
         } else if (st >= 0x80u && st < 0xF0u)
-            fg_box_midi_in(&fgx_box, (uint8_t)st, (uint8_t)(pkt >> 16), (uint8_t)(pkt >> 24));
+            fg_box_midi_in(&fgx_box, midi_in_source[at], (uint8_t)st, (uint8_t)(pkt >> 16), (uint8_t)(pkt >> 24));
     }
     if (midi_in_overflow) {
         mi_r = mi_w;

@@ -195,14 +195,14 @@ static volatile uint32_t mi_w, mi_r, mo_w, mo_r;
 static volatile uint8_t midi_in_overflow;               /* audio ISR discards a broken stream and releases notes */
 
 #if FELUCCA_FG
-static void fgx_rt_push(uint32_t st);                   /* fgbox.c */
+static void fgx_rt_push(uint32_t st, uint32_t source);   /* fgbox.c */
 #endif
 static int midi_enqueue(uint32_t pkt, uint32_t source)
 {
     uint32_t at = mi_w % MQ;
 #if FELUCCA_FG
     if (((pkt >> 8) & 0xFFu) >= 0xF8u) {               /* the clock goes straight to the audio, with its time */
-        fgx_rt_push((pkt >> 8) & 0xFFu);
+        fgx_rt_push((pkt >> 8) & 0xFFu, source);
         return 1;
     }
 #endif
