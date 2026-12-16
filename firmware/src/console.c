@@ -421,9 +421,17 @@ static void con_fgx(const char *p)
     uint32_t half = HALF_FRAMES * 544u;
     if (con_word(&p, "reset")) {
         fgx_box.t_max = fgx_box.t_core0_max = fgx_box.t_core1_max = 0;
+        for (unsigned t = 0; t < 8u; t++) fgx_box.t_trk_max[t] = 0;
         fgx_box.t_n = 0;
         fgx_frame_us_max = 0;
         con_puts("fg: reset\r\n");
+        return;
+    }
+    if (con_word(&p, "reparto")) {                       /* 0 por la carga, 1 por familia, 2 prueba: otro reparto en cada bloque */
+        int ok = 0;
+        uint32_t v = con_num(&p, &ok);
+        if (ok && v <= 2u) { fgx_box.c1_mode = (uint8_t)v; fgx_box.c1_set = 0; }
+        con_kv("reparto", fgx_box.c1_mode);
         return;
     }
     con_kv("seguro", fgx_safe);
@@ -444,7 +452,27 @@ static void con_fgx(const char *p)
     con_kv("cuadro_bandas_us", (int32_t)fgx_band_us);  /* las 15 bandas a RGB565 (sin esperar al SPI) */
     con_kv("bandas_mandadas", (int32_t)fgx_sent);
     con_kv("tocando", b->playing);
-    con_kv("voces", (int32_t)(fg_synth_voices(&b->SY[0]) * 1000u + fg_synth_voices(&b->SY[1]) * 100u + fg_synth_voices(&b->SY[2]) * 10u + fg_synth_voices(&b->SY[3])));
+    {   /* voces sonando por pista (8 dígitos, pista 1 a la izquierda; las de percusión, 0) */
+        int32_t v = 0;
+        for (unsigned t = 0; t < 8u; t++) v = v * 10 + (int32_t)(b->E[t].k == FBX_EK_SYNTH ? fg_synth_voices(&b->E[t].u.synth) : 0u);
+        con_kv("voces", v);
+    }
+    {   /* cada pista: su motor, por mil del bloque (promedio y máximo) y en qué núcleo corre */
+        static const char *const KN[FBX_EK_N] = {"bombo", "caja", "metal", "perc", "sinte", "nuevo"};
+        char k[24];
+        for (unsigned t = 0; t < 8u; t++) {
+            k[0] = 'p'; k[1] = 'i'; k[2] = 's'; k[3] = 't'; k[4] = 'a'; k[5] = (char)('1' + t); k[6] = 0;
+            con_puts(k); con_puts("_motor "); con_puts(b->E[t].k < FBX_EK_N ? KN[b->E[t].k] : "-"); con_puts("\r\n");
+            k[6] = '_'; k[7] = 'p'; k[8] = 'm'; k[9] = 0; con_kv(k, (int32_t)(b->t_trk[t] * 1000u / half));
+            k[9] = '_'; k[10] = 'm'; k[11] = 'a'; k[12] = 'x'; k[13] = 0; con_kv(k, (int32_t)(b->t_trk_max[t] * 1000u / half));
+            k[6] = '_'; k[7] = 'n'; k[8] = 'u'; k[9] = 'c'; k[10] = 'l'; k[11] = 'e'; k[12] = 'o'; k[13] = 0; con_kv(k, (int32_t)((b->on_c1 >> t) & 1u));
+        }
+    }
+    con_kv("reparto", b->c1_mode);                      /* 0 por la carga, 1 por familia, 2 prueba */
+    con_kv("reparto_nucleo1", b->on_c1);                /* bit t: la pista t+1 en el núcleo 1 */
+    con_kv("reparto_cambios", (int32_t)b->c1_moves);
+    con_kv("nucleo0_antes_mezcla_pct", (int32_t)(b->t_pre0 * 100u / half));
+    con_kv("nucleo1_antes_mezcla_pct", (int32_t)(b->t_pre1 * 100u / half));
     con_kv("voces_max", b->maxv);
     con_kv("reloj_bpm", b->a_bpm);                      /* el reloj de fuera: tempo, último desfase corregido */
     con_kv("reloj_desfase_us", (int32_t)((int64_t)b->ck_err * 1000000 / 44100));

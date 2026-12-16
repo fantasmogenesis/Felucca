@@ -12,9 +12,6 @@
  * silent and the screen says so, so the FM-1 stays up for a reinstall. */
 #include "fg_box.h"
 
-#ifndef FGX_VERSION
-#define FGX_VERSION "0.10"                             /* (lo que dice INFO a la app) */
-#endif
 #define FGX_VIS_HIST 1u                                /* cuadros de historia para repite/stutter/reversa del visual */
 static fg_box_t fgx_box __attribute__((section(".pool")));
 static uint8_t fgx_vis[28800u + 8640u + FGX_VIS_HIST * 7200u + 64u] __attribute__((section(".pool"), aligned(4)));
@@ -54,6 +51,7 @@ static void fgx_chunk(int32_t *out, uint32_t n)        /* audio ISR, via audio_b
     int32_t mg = fx_usb_fixed ? MASTER_FULL : (int32_t)song.master_q12;
 #if FELUCCA_UAC_MT
     uac_stem_off = fgx_off;                            /* uac_tap reads the tracks of this block (usb.c) */
+    uac_mix = fgx_box.usbmix;                          /* (GLO pág. 5 AUDIO USB) */
 #endif
     if (fgx_off == 0u) {
         if (fgx_ready && !fgx_safe) {
@@ -256,7 +254,7 @@ static void fgx_init(void)                             /* before audio_init */
     fgx_box.store_info = fgx_info;
     fgx_box.sysex_out = fgx_sysex_out;
     fgx_box.usr_io = flash_ok ? &fgx_usr_io : 0;
-    fgx_box.version = "FNTSMG-1 " FGX_VERSION;
+    fgx_box.version = FELUCCA_VERSION;                   /* (lo que dice INFO a la app: la misma que el arranque) */
     fgx_box.ms = fgx_ms;
     fg_box_init(&fgx_box, fgx_vis, 240, 240, FGX_VIS_HIST, 0x5eed1u ^ fm1_ticks());
     fgx_box.blk_ticks = HALF_FRAMES * FM1_TICKS_PER_US * 1000000u / 44100u;   /* (la polifonía mide el núcleo 1 contra esto) */
@@ -266,6 +264,7 @@ static void fgx_init(void)                             /* before audio_init */
 #if FELUCCA_UAC_MT
     for (uint32_t t = 0; t < 8u; t++)
         uac_stem[t] = fgx_box.trk[t];
+    fgx_box.usb_mt = 1;
 #endif
 }
 static void fgx_boot(void)                             /* after the timers: the flash and fm1_ms work */

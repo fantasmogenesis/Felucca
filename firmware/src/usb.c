@@ -23,8 +23,13 @@
  * at 44.1 kHz; at 48 kHz uac_tap resamples (polyphase FIR 160 / 147, uac_fir.h) into the ring. 44.1 kHz,
  * the rate until a host asks for another, sends the samples as before, bit for bit.
  * FELUCCA_UAC_MT=1 (the groovebox, FELUCCA_FG): 8 channels instead of 2, the 8 tracks before the mix and its
- * effects (uac_stem, set by fgbox.c), 6 dB down so a hot track does not clip, 44.1 kHz only: 736 bytes a
- * packet. 10 channels (920 bytes) do not fit: about one packet in 8 is not ready when the host asks. */
+ * effects (uac_stem, set by fgbox.c), 6 dB down so a hot track does not clip: 736 bytes a packet at 44.1 kHz.
+ * 10 channels (920 bytes) do not fit: about one packet in 8 is not ready when the host asks. At 48 kHz (for a
+ * macOS aggregate device with 48 kHz-only boxes) the 8 tracks are resampled by 62 / 57, not 160 / 147: the
+ * stream runs 258 ppm under 48 kHz, so the ring only ever needs packets one frame short and the largest stays
+ * 48 frames (768 bytes; 160 / 147 runs 400 ppm over and needs 49-frame packets, 784 bytes). The 8-track FIR is
+ * shorter (16 taps, uac_fir.h UAC_FIR8) and takes 4 tracks a pass with 64-bit multiply-adds: a third of the
+ * stereo FIR's cost per track. */
 #include "../hal/fm1_usb.h"   /* registers; relative, so the loader and the host tests find it too */
 #ifndef FELUCCA_CDC
 #define FELUCCA_CDC 0
@@ -45,7 +50,7 @@
 #undef FELUCCA_UAC_MT
 #define FELUCCA_UAC_MT 0
 #endif
-#if !FELUCCA_UAC || FELUCCA_UAC_MT
+#if !FELUCCA_UAC
 #undef FELUCCA_UAC_48K
 #define FELUCCA_UAC_48K 0
 #endif
@@ -91,17 +96,36 @@ static struct {
  * 48..119 with no glitch; one render was once seen 29 frames under the floor: a packet (46) must
  * still be in hand then. */
 #define UA_N 512u                /* ring, frames (16-bit L | R << 16); a power of two */
+#if FELUCCA_UAC_MT
+/* the groovebox renders a whole half before its first block reaches the ring (fgbox.c), so the fill at a
+ * render's start must carry every packet the render can span: three (3 x 46) for a render of up to a half.
+ * With Felucca's band (80) a render over ~60 % of a half ran the ring dry (firmware/host/uac48mt_test.c) */
+#define UA_PRIME 162u
+#define UA_LO 140u
+#define UA_HI 184u
+#else
 #define UA_PRIME 104u            /* silence ahead of the first rendered frame */
 #define UA_LO 80u                /* a render may start late: keep a packet and more in hand */
 #define UA_HI 128u
+#endif
 #define UAC_RATE 44100u
 #if FELUCCA_UAC_48K
 /* 48 kHz: the same times in 48 kHz frames (x 160 / 147); a render of HALF_FRAMES gives 139..140 frames */
+#define UA_REND48 ((HALF_FRAMES * 160u + 146u) / 147u)
+#if FELUCCA_UAC_MT
+/* 8 tracks: 62 / 57 runs slow, so the fill sits at the band's floor (packets of 47 hold it there), and the
+ * groovebox renders a whole half before its first block reaches the ring (fgbox.c): the floor must carry the
+ * three packets a render of up to a half can span (3 x 48), with a frame to spare */
+#define UA_PRIME48 176u
+#define UA_LO48 152u
+#define UA_HI48 200u
+#define UA_MAXF 48u              /* 48 or 47, never 48 + 1 (uac_packet) */
+#else
 #define UA_PRIME48 113u
 #define UA_LO48 87u
 #define UA_HI48 139u
-#define UA_REND48 ((HALF_FRAMES * 160u + 146u) / 147u)
 #define UA_MAXF 49u              /* frames in the largest packet: 48 + 1 */
+#endif
 _Static_assert(UA_HI48 + UA_REND48 + UA_MAXF < UA_N, "the ring holds the band, a render and a packet (48 kHz)");
 #else
 #define UA_MAXF 46u              /* frames in the largest packet */
@@ -110,7 +134,11 @@ _Static_assert(UA_HI48 + UA_REND48 + UA_MAXF < UA_N, "the ring holds the band, a
 #define UA_W (UA_CH / 2u)                 /* words a frame */
 #define UAC_MAXP (UA_MAXF * 2u * UA_CH)
 _Static_assert(UA_HI + HALF_FRAMES + UA_MAXF < UA_N, "the ring holds the band, a render and a packet");
+#if FELUCCA_UAC_MT && FELUCCA_UAC_48K
+_Static_assert(UAC_MAXP <= 768u, "8 tracks at 48 kHz: 48 frames (736 measured in time; 768 to be measured)");
+#else
 _Static_assert(UAC_MAXP <= 736u, "the largest packet EP4 sends in time (measured)");
+#endif
 static uint32_t ua_ring[UA_N * UA_W];
 #define UA_AT(f) (&ua_ring[((f) & (UA_N - 1u)) * UA_W])
 static volatile uint32_t ua_w, ua_r;
@@ -118,6 +146,7 @@ static uint32_t ep4tx[UA_MAXF * UA_W] __attribute__((aligned(4)));
 #if FELUCCA_UAC_MT
 static const int32_t *uac_stem[8];       /* the tracks of the half being played and where this block is in it */
 static uint32_t uac_stem_off;
+static volatile uint8_t uac_mix;         /* AUDIO USB MEZCLA (fgbox.c): the stereo out in 1-2, as the 2-channel build */
 #endif
 static struct {
     volatile uint8_t alt;        /* streaming interface setting: 1 = the host records */
@@ -141,6 +170,20 @@ static struct {
 } uac;
 #if FELUCCA_UAC_48K
 #include "uac_fir.h"
+#if FELUCCA_UAC_MT
+/* the 8-track resampler's input history: the last 16 frames of each track, a frame's 8 tracks side by side,
+ * written twice so a window of UAC_FIR8_N never wraps */
+#define RS_H 16u
+_Static_assert(RS_H >= UAC_FIR8_N && (RS_H & (RS_H - 1u)) == 0, "the history holds a window");
+static struct {
+    int16_t x[2u * RS_H][8];
+    uint32_t w;                  /* input frames written */
+    uint32_t ph;                 /* the next output's phase, 0..61 (its newest input frame: the next written) */
+#if FELUCCA_UAC_TONE
+    uint32_t tone;
+#endif
+} rs;
+#else
 /* the resampler's input history: the last 32 frames, written twice so a window of UAC_FIR_N never wraps */
 #define RS_H 32u
 _Static_assert(RS_H >= UAC_FIR_N && (RS_H & (RS_H - 1u)) == 0, "the history holds a window");
@@ -152,6 +195,7 @@ static struct {
     uint32_t tone;
 #endif
 } rs;
+#endif
 #endif
 #endif
 
@@ -262,7 +306,7 @@ static void midi_out_event(uint32_t pkt)            /* from the audio ISR */
 #define D_CFG(len, nif) 9, 2, (len) & 0xFF, (len) >> 8, (nif), 1, 0, 0x80, 50
 #define D_IAD(first, n, cls, sub, proto) 8, 0x0B, (first), (n), (cls), (sub), (proto), 0
 #if FELUCCA_UAC_48K
-#define D_FMT 14, 0x24, 2, 1, 2, 2, 16, 2, 0x44, 0xAC, 0x00, 0x80, 0xBB, 0x00,   /* 44100, 48000 */
+#define D_FMT 14, 0x24, 2, 1, UA_CH, 2, 16, 2, 0x44, 0xAC, 0x00, 0x80, 0xBB, 0x00,   /* 44100, 48000 */
 #define FMT_LEN 14
 #elif FELUCCA_UAC
 #define D_FMT 11, 0x24, 2, 1, UA_CH, 2, 16, 1, UAC_RATE & 0xFF, (UAC_RATE >> 8) & 0xFF, UAC_RATE >> 16,
@@ -1065,7 +1109,12 @@ static __attribute__((noinline)) void uac_render_start(void)   /* audio ISR, bef
         if (uac.ring48) {                               /* the resampler starts from silence */
             prime = UA_PRIME48;
             for (i = 0; i < 2u * RS_H; i++)
+#if FELUCCA_UAC_MT
+                for (j = 0; j < 8u; j++)
+                    rs.x[i][j] = 0;
+#else
                 rs.l[i] = rs.r[i] = 0;
+#endif
             rs.w = rs.ph = 0;
         }
 #endif
@@ -1092,7 +1141,70 @@ static inline int32_t uac_s16(int32_t v)
     return v > 32767 ? 32767 : v < -32768 ? -32768 : v;
 }
 
-#if FELUCCA_UAC_48K
+#if FELUCCA_UAC_48K && FELUCCA_UAC_MT
+/* the 8 tracks, 44.1 -> 48 kHz (x 62 / 57, a little under: see the top), one block: each input frame's tracks
+ * (6 dB down, as at 44.1) enter the history, then the 1 or 2 output frames whose newest input it is: phase ph,
+ * the window of UAC_FIR8_N frames ending at it, 4 tracks a pass (64-bit multiply-adds, a tap loaded once for
+ * the 4), the taps of phase ph (or of 61 - ph backwards: the prototype is symmetric), Q30. */
+#define UAC_FIR8_PASS(c, step)                                                                        \
+    for (g = 0; g < 8u; g += 4u) {                                                                    \
+        const int16_t *x = &rs.x[s][g];                                                               \
+        const int32_t *q = (c);                                                                       \
+        int64_t a0 = 1 << (UAC_FIR_Q - 1), a1 = a0, a2 = a0, a3 = a0;                                 \
+        for (j = UAC_FIR8_N; j; j--, x += 8) {                                                        \
+            int32_t t = *q;                                                                           \
+            q += (step);                                                                              \
+            a0 += (int64_t)t * x[0];                                                                  \
+            a1 += (int64_t)t * x[1];                                                                  \
+            a2 += (int64_t)t * x[2];                                                                  \
+            a3 += (int64_t)t * x[3];                                                                  \
+        }                                                                                             \
+        f[g / 2u] = (uint32_t)(uint16_t)uac_s16((int32_t)(a0 >> UAC_FIR_Q)) |                          \
+                    (uint32_t)(uint16_t)uac_s16((int32_t)(a1 >> UAC_FIR_Q)) << 16;                     \
+        f[g / 2u + 1u] = (uint32_t)(uint16_t)uac_s16((int32_t)(a2 >> UAC_FIR_Q)) |                     \
+                         (uint32_t)(uint16_t)uac_s16((int32_t)(a3 >> UAC_FIR_Q)) << 16;                \
+    }
+static __attribute__((noinline)) void uac_tap48(const int32_t *out, uint32_t n)
+{
+    uint32_t w = ua_w, i, j, g, t, k = 0, h = rs.w, ph = rs.ph, o = uac_stem_off;
+    if (UA_N - (w - ua_r) < n + n / 8u + 2u) {         /* nobody reads: drop the block (<= n * 62 / 57 + 1) */
+        uac.overruns++;
+        return;
+    }
+    for (i = 0; i < n; i++) {
+        uint32_t s = h & (RS_H - 1u);
+        for (t = 0; t < 8u; t++) {
+            int16_t v = uac_mix ? (t < 2u ? (int16_t)uac_s16(out[2u * i + t]) : 0)
+                                : uac_stem[t] ? (int16_t)uac_s16(uac_stem[t][o + i] >> 1) : 0;
+            rs.x[s][t] = rs.x[s + RS_H][t] = v;
+        }
+        h++;
+        s = (h - UAC_FIR8_N) & (RS_H - 1u);             /* the window: oldest .. this frame */
+        do {
+            uint32_t *f = UA_AT(w + k++);
+            if (ph < UAC_FIR8_L / 2u)
+                UAC_FIR8_PASS(UAC_FIR8[ph], 1)
+            else
+                UAC_FIR8_PASS(&UAC_FIR8[UAC_FIR8_L - 1u - ph][UAC_FIR8_N - 1u], -1)
+#if FELUCCA_UAC_TONE
+            {   /* bench: the triangles at 48 kHz (not resampled) in every pair of tracks, one per output frame */
+                uint32_t tt = rs.tone, q = tt < 50u ? tt : 100u - tt, q2 = tt < 50u ? 50u - tt : tt - 50u;
+                rs.tone = tt == 99u ? 0u : tt + 1u;
+                for (g = 0; g < UA_W; g++)
+                    f[g] = (uint32_t)(uint16_t)(int16_t)((int32_t)q * 1000 - 25000) |
+                           (uint32_t)(uint16_t)(int16_t)((int32_t)q2 * 1000 - 25000) << 16;
+            }
+#endif
+            ph += UAC_FIR8_M;
+        } while (ph < UAC_FIR8_L);
+        ph -= UAC_FIR8_L;
+    }
+    rs.w = h;
+    rs.ph = ph;
+    RING_PUBLISH();
+    ua_w = w + k;
+}
+#elif FELUCCA_UAC_48K
 /* 44.1 -> 48 kHz (x 160 / 147), one block: each input frame enters the history, then the 1 or 2 output
  * frames whose newest input it is: phase ph, the window of UAC_FIR_N frames ending at it, the taps of
  * phase ph (or of 159 - ph backwards: the prototype is symmetric), Q30 into 64-bit sums. */
@@ -1171,16 +1283,21 @@ static __attribute__((noinline)) void uac_tap(const int32_t *out, uint32_t n)   
          * recorded frame must follow the one before, so a lost or repeated frame shows exactly */
         static uint32_t ph;
         for (i = 0; i < n; i++, ph = ph == 99u ? 0u : ph + 1u) {
-            uint32_t q = ph < 50u ? ph : 100u - ph, q2 = ph < 50u ? 50u - ph : ph - 50u;
-            ua_ring[(w + i) & (UA_N - 1u)] = (uint32_t)(uint16_t)(int16_t)((int32_t)q * 1000 - 25000) |
-                                             (uint32_t)(uint16_t)(int16_t)((int32_t)q2 * 1000 - 25000) << 16;
+            uint32_t q = ph < 50u ? ph : 100u - ph, q2 = ph < 50u ? 50u - ph : ph - 50u, j;
+            for (j = 0; j < UA_W; j++)                  /* (8 tracks: in every pair) */
+                UA_AT(w + i)[j] = (uint32_t)(uint16_t)(int16_t)((int32_t)q * 1000 - 25000) |
+                                  (uint32_t)(uint16_t)(int16_t)((int32_t)q2 * 1000 - 25000) << 16;
         }
         (void)out;
     }
 #elif FELUCCA_UAC_MT
-    (void)out;
     for (i = 0; i < n; i++) {                           /* the tracks, two to a word */
         uint32_t *f = UA_AT(w + i), j = uac_stem_off + i, t;
+        if (uac_mix) {
+            f[0] = (uint32_t)(uint16_t)uac_s16(out[2u * i]) | (uint32_t)(uint16_t)uac_s16(out[2u * i + 1u]) << 16;
+            f[1] = f[2] = f[3] = 0u;
+            continue;
+        }
         for (t = 0; t < 8u; t += 2u)
             f[t / 2u] = uac_stem[t] ? (uint32_t)(uint16_t)uac_s16(uac_stem[t][j] >> 1) |
                                           (uint32_t)(uint16_t)uac_s16(uac_stem[t + 1u][j] >> 1) << 16 : 0u;
@@ -1218,7 +1335,7 @@ static uint32_t uac_packet(uint32_t *d)
             d[i] = 0;
         return n;
     }
-    if (uac.fill_min > hi) {
+    if (uac.fill_min > hi && n < UA_MAXF) {             /* (8 tracks at 48 kHz: never, see UA_MAXF) */
         n++;
         uac.adj_up++;
     } else if (uac.fill_min < lo) {
